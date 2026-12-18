@@ -1086,6 +1086,10 @@ impl LearnToken {
     // ── Admin ─────────────────────────────────────────────────────────────
 
     /// Grant an admin role to an address. Admin only.
+    ///
+    /// Granting the `Admin` role is restricted to the primary admin to prevent
+    /// an Admin-role grantee from escalating privileges (e.g. creating a second
+    /// admin they control to satisfy multisig upgrade checks).
     pub fn grant_role(
         env: Env,
         caller: Address,
@@ -1095,6 +1099,9 @@ impl LearnToken {
         Self::ensure_not_paused(&env)?;
         caller.require_auth();
         if !storage::has_role(&env, &caller, &storage::AdminRole::Admin) {
+            return Err(ContractError::NotAuthorized);
+        }
+        if role == storage::AdminRole::Admin && caller != storage::get_admin(&env) {
             return Err(ContractError::NotAuthorized);
         }
         storage::add_admin(&env, &address, &role);
@@ -1121,7 +1128,9 @@ impl LearnToken {
 
     /// Add a new admin with a specific role (#212).
     ///
-    /// Requires authorization from an existing Admin.
+    /// Requires authorization from an existing Admin. Granting the `Admin`
+    /// role is restricted to the primary admin to prevent privilege escalation
+    /// via role-based upgrade/mint paths.
     pub fn add_admin(
         env: Env,
         caller: Address,
@@ -1130,6 +1139,9 @@ impl LearnToken {
         Self::ensure_not_paused(&env)?;
         caller.require_auth();
         if !storage::has_role(&env, &caller, &storage::AdminRole::Admin) {
+            return Err(ContractError::NotAuthorized);
+        }
+        if admin_info.role == storage::AdminRole::Admin && caller != storage::get_admin(&env) {
             return Err(ContractError::NotAuthorized);
         }
 
@@ -1163,6 +1175,10 @@ impl LearnToken {
     }
 
     /// Perform a critical operation requiring multi-sig authorization from two admins (#212).
+    ///
+    /// At least one signer must be the primary admin to prevent two Admin-role
+    /// grantees (created by a compromised non-primary admin) from acting as a
+    /// unilateral multisig.
     pub fn execute_multisig_op(
         env: Env,
         caller: Address,
@@ -1182,6 +1198,11 @@ impl LearnToken {
             return Err(ContractError::NotAuthorized);
         }
 
+        let primary_admin = storage::get_admin(&env);
+        if caller != primary_admin && co_signer != primary_admin {
+            return Err(ContractError::NotAuthorized);
+        }
+
         env.events().publish(
             (Symbol::new(&env, "multisig_op_executed"),),
             (&caller, &co_signer, &operation),
@@ -1190,6 +1211,10 @@ impl LearnToken {
     }
 
     /// Upgrade contract wasm code with multi-sig authorization (#212, #213).
+    ///
+    /// At least one signer must be the primary admin. This closes the
+    /// escalation path where a non-primary Admin-role holder grants Admin to a
+    /// second controlled address and uses the pair to install arbitrary wasm.
     pub fn upgrade_multisig(
         env: Env,
         caller: Address,
@@ -1206,6 +1231,11 @@ impl LearnToken {
         if !storage::has_role(&env, &caller, &storage::AdminRole::Admin)
             || !storage::has_role(&env, &co_signer, &storage::AdminRole::Admin)
         {
+            return Err(ContractError::NotAuthorized);
+        }
+
+        let primary_admin = storage::get_admin(&env);
+        if caller != primary_admin && co_signer != primary_admin {
             return Err(ContractError::NotAuthorized);
         }
 
@@ -4934,5 +4964,124 @@ mod tests {
 
         assert_eq!(client.execute_proposal(&proposal_id), 0);
         assert_eq!(client.get_proposal(&proposal_id).unwrap().winning_choice, 0);
+    }
+
+    #[test]
+    fn test_non_primary_admin_cannot_grant_admin_role() {
+        let env = Env::default();
+        let (admin, lt_id, _) = setup(&env);
+        let client = LearnTokenClient::new(&env, &lt_id);
+        let attacker = Address::generate(&env);
+        let accomplice = Address::generate(&env);
+
+        env.mock_all_auths();
+        // Primary admin grants Admin role to attacker (legit bootstrap case).
+        client.grant_role(&admin, &attacker, &storage::AdminRole::Admin);
+
+        // Non-primary admin must not be able to grant Admin to a controlled address.
+        let err = client
+            .try_grant_role(&attacker, &accomplice, &storage::AdminRole::Admin)
+            .err()
+            .expect("should fail")
+            .expect("expected typed error");
+        assert_eq!(err, ContractError::NotAuthorized);
+        assert!(!client.has_role(&accomplice, &storage::AdminRole::Admin));
+    }
+
+    #[test]
+    fn test_non_primary_admin_cannot_add_admin_role() {
+        let env = Env::default();
+        let (admin, lt_id, _) = setup(&env);
+        let client = LearnTokenClient::new(&env, &lt_id);
+        let attacker = Address::generate(&env);
+        let accomplice = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.grant_role(&admin, &attacker, &storage::AdminRole::Admin);
+
+        let err = client
+            .try_add_admin(
+                &attacker,
+                &AdminInfo {
+                    address: accomplice.clone(),
+                    role: storage::AdminRole::Admin,
+                },
+            )
+            .err()
+            .expect("should fail")
+            .expect("expected typed error");
+        assert_eq!(err, ContractError::NotAuthorized);
+        assert!(!client.has_role(&accomplice, &storage::AdminRole::Admin));
+    }
+
+    #[test]
+    fn test_non_primary_admin_cannot_escalate_to_mint_via_admin_grant() {
+        let env = Env::default();
+        let (admin, lt_id, _) = setup(&env);
+        let client = LearnTokenClient::new(&env, &lt_id);
+        let attacker = Address::generate(&env);
+        let accomplice = Address::generate(&env);
+        let recipient = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.grant_role(&admin, &attacker, &storage::AdminRole::Admin);
+
+        // Blocked escalation: attacker cannot create a second admin they control.
+        let err = client
+            .try_grant_role(&attacker, &accomplice, &storage::AdminRole::Admin)
+            .err()
+            .expect("should fail")
+            .expect("expected typed error");
+        assert_eq!(err, ContractError::NotAuthorized);
+
+        // The accomplice never gained Admin (and thus no all-roles power) and cannot mint.
+        let mint_err = client
+            .try_mint(&accomplice, &recipient, &1_000)
+            .err()
+            .expect("should fail")
+            .expect("expected typed error");
+        assert_eq!(mint_err, ContractError::NotAuthorized);
+    }
+
+    #[test]
+    fn test_upgrade_multisig_requires_primary_admin_signer() {
+        let env = Env::default();
+        let (admin, lt_id, _) = setup(&env);
+        let client = LearnTokenClient::new(&env, &lt_id);
+        let attacker = Address::generate(&env);
+        let accomplice = Address::generate(&env);
+
+        env.mock_all_auths();
+        // Both are Admin-role holders but neither is the primary admin.
+        client.grant_role(&admin, &attacker, &storage::AdminRole::Admin);
+        client.grant_role(&admin, &accomplice, &storage::AdminRole::Admin);
+
+        let fake_hash = BytesN::from_array(&env, &[9u8; 32]);
+        let err = client
+            .try_upgrade_multisig(&attacker, &accomplice, &fake_hash)
+            .err()
+            .expect("should fail")
+            .expect("expected typed error");
+        assert_eq!(err, ContractError::NotAuthorized);
+    }
+
+    #[test]
+    fn test_execute_multisig_op_requires_primary_admin_signer() {
+        let env = Env::default();
+        let (admin, lt_id, _) = setup(&env);
+        let client = LearnTokenClient::new(&env, &lt_id);
+        let attacker = Address::generate(&env);
+        let accomplice = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.grant_role(&admin, &attacker, &storage::AdminRole::Admin);
+        client.grant_role(&admin, &accomplice, &storage::AdminRole::Admin);
+
+        let err = client
+            .try_execute_multisig_op(&attacker, &accomplice, &Symbol::new(&env, "sensitive_op"))
+            .err()
+            .expect("should fail")
+            .expect("expected typed error");
+        assert_eq!(err, ContractError::NotAuthorized);
     }
 }
